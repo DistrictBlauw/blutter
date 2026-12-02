@@ -25,7 +25,41 @@ static std::unordered_map<std::string, std::string> OP_MAP {
 	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, { ">>", "shar" }, { "<<", "shal" }, { ">>>", "shr" }
 };
 
-// valid chars for IDA name are alphanumeric, '_', '$', '?' and '@' (see NameChars in ida.cfg)
+// Emit a Python string literal that survives any byte sequence we dump.
+// Dart string constants are already escaped by Util::UnescapeWithQuote(), which
+// produces sequences such as \?, \N{...} and a trailing backslash. Those are
+// invalid/ambiguous escapes in Python triple-quoted literals and can abort the
+// whole addNames.py with SyntaxError. Always go through this helper.
+static std::string quotePythonString(const std::string& s)
+{
+	std::string out;
+	out.reserve(s.size() + 2);
+	out += '"';
+	for (unsigned char c : s) {
+		switch (c) {
+		case '\\': out += "\\\\"; break;
+		case '"': out += "\\\""; break;
+		case '\n': out += "\\n"; break;
+		case '\r': out += "\\r"; break;
+		case '\t': out += "\\t"; break;
+		default:
+			if (c < 0x20 || c == 0x7f) {
+				out += std::format("\\x{:02x}", static_cast<int>(c));
+			}
+			else {
+				out += static_cast<char>(c);	// UTF-8 bytes pass through
+			}
+			break;
+		}
+	}
+	out += '"';
+	return out;
+}
+
+// IDA 7.5 default NameChars is "$?@" + "_0123456789" + A-Z + a-z. IDA 9.x
+// accepts a superset, so this conservative set is valid on every supported
+// version. Do not widen it to the 9.x set: names with & ( ) % [ ] would then
+// be rejected by older IDA. Non-members are mapped to legal characters instead.
 static std::string makeValidIdaName(const std::string& name)
 {
 	std::string out;
@@ -44,6 +78,10 @@ static std::string makeValidIdaName(const std::string& name)
 		else {
 			out += '_';
 		}
+	}
+	// IDA rejects an identifier whose first character is a digit.
+	if (!out.empty() && out[0] >= '0' && out[0] <= '9') {
+		out.insert(out.begin(), '_');
 	}
 	return out;
 }
@@ -105,12 +143,18 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 {
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
+	of << "# -*- coding: utf-8 -*-\n";
 	of << "import ida_funcs\n";
 	of << "import idaapi\n";
 	of << "import idc\n\n";
+	// SN_NOWARN moved around between IDA versions; fall back to no flags.
+	of << "_SN_NOWARN = getattr(idaapi, 'SN_NOWARN', 0)\n";
 	of << "def set_name(ea, name):\n";
-	of << "\tif not idaapi.set_name(ea, name):\n";
-	of << "\t\tprint('blutter: failed to set name at %#x: %s' % (ea, name))\n\n";
+	of << "\ttry:\n";
+	of << "\t\tif not idaapi.set_name(ea, name, _SN_NOWARN):\n";
+	of << "\t\t\tprint('blutter: failed to set name at %#x: %s' % (ea, name))\n";
+	of << "\texcept Exception as e:\n";
+	of << "\t\tprint('blutter: set_name error at %#x: %s' % (ea, e))\n\n";
 
 	for (auto lib : app.libs) {
 		auto lib_prefix = makeValidIdaName(lib->GetName());
@@ -126,15 +170,16 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				if (fnSize > 0) {
 					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_name, name.c_str(), ep);
+				const auto fullName = std::format("{}_{}::{}_{:x}", lib_prefix, cls_name, name, ep);
+				of << std::format("set_name({:#x}, {})\n", ep, quotePythonString(fullName));
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_name, name.c_str(), ep);
+						of << std::format("set_name({:#x}, {})\n", payloadAddr, quotePythonString(fullName + "_miss"));
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_name, name.c_str(), ep);
+						of << std::format("set_name({:#x}, {})\n", morphicAddr, quotePythonString(fullName + "_check"));
 					}
 				}
 			}
@@ -145,7 +190,7 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		auto stub = item.second;
 		const auto ep = stub->Address();
 		auto name = makeValidIdaName(stub->FullName());
-		of << std::format("set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		of << std::format("set_name({:#x}, {})\n", ep, quotePythonString(std::format("{}_{:x}", name, ep)));
 		if (stub->Size() == 0)
 			continue;
 		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
@@ -172,7 +217,7 @@ def create_Dart_structs():
 	sid2 = idc.import_type(-1, "DartObjectPool")
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
-		of << "\tidc.set_member_cmt(sid2, " << offset << ", '''" << comment << "''', True)\n";
+		of << "\tidc.set_member_cmt(sid2, " << offset << ", " << quotePythonString(comment) << ", True)\n";
 	}
 	of << "\treturn sid1, sid2\n";
 	of << "thrs, pps = create_Dart_structs()\n";
