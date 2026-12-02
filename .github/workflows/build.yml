@@ -1,0 +1,131 @@
+# Build blutter with GitHub Actions (Windows + Linux).
+#
+# What it does:
+#   1. Fetch the Dart SDK source (sparse clone) and build the Dart VM static library
+#      (installed into packages/lib + packages/include, cached per OS and dart version)
+#   2. Build the blutter executable into bin/
+#   3. Upload bin/ as an artifact
+#
+# Manually triggered from the "Actions" tab -> "Build Blutter" -> "Run workflow".
+# The first build for a given dart version takes a while (fetching + compiling the Dart VM).
+# Later runs with the same parameters reuse the cached packages/ directory and only
+# rebuild the blutter executable itself.
+#
+# Note: the workflow only BUILDS blutter, it does not run it (no sample app here).
+#   After downloading the artifact, place the files in bin/ of your blutter checkout
+#   (Windows: keep capstone.dll and the icu*.dll next to the exe), then run:
+#       python blutter.py <apk-or-dir-with-libapp.so/libflutter.so> <outdir>
+#
+# Windows needs external/capstone + external/icu-windows: scripts/init_env_win.py
+#   downloads them automatically (same as the local setup described in README).
+# Linux: capstone 4.0.2 is built from source because Ubuntu ships capstone 5.x
+#   which is not the version blutter is developed against.
+
+name: Build Blutter
+
+on:
+  workflow_dispatch:
+    inputs:
+      dart_version:
+        description: 'Dart VM version to build, e.g. 3.4.2 (a tag of https://github.com/dart-lang/sdk/tags)'
+        required: true
+        default: '3.4.2'
+      target_os:
+        description: 'Target OS of the app to analyze'
+        required: true
+        type: choice
+        default: 'android'
+        options: ['android', 'ios']
+      target_arch:
+        description: 'Target architecture of the app to analyze'
+        required: true
+        type: choice
+        default: 'arm64'
+        options: ['arm64', 'x64']
+      snapshot_hash:
+        description: 'Optional snapshot hash from the target libflutter.so (empty = build without it)'
+        required: false
+        default: ''
+      no_analysis:
+        description: 'Build the "no-analysis" variant (required for Dart < 2.15)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies & capstone 4.0.2 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libicu-dev
+          git clone -b 4.0.2 --depth 1 https://github.com/capstone-engine/capstone.git /tmp/capstone
+          cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release \
+            -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF
+          cmake --build /tmp/capstone/build --parallel
+          sudo cmake --install /tmp/capstone/build
+
+      # MSVC is needed for building both the Dart VM library and blutter with Ninja
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # Downloads the prebuilt capstone 4.0.2 and ICU for Windows into external/
+      #   and copies the required dlls into bin/
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install requests
+          python scripts/init_env_win.py
+
+      # packages/ holds the installed Dart VM static library and headers.
+      #   On a cache hit, the whole Dart SDK fetch/build step below is skipped.
+      - name: Restore Dart VM library cache
+        id: dartvm_cache
+        uses: actions/cache@v4
+        with:
+          path: packages
+          key: dartvm-${{ runner.os }}-${{ inputs.dart_version }}_${{ inputs.target_os }}_${{ inputs.target_arch }}_${{ inputs.snapshot_hash }}
+
+      # same as: python dartvm_fetch_build.py <version> <os> <arch> [<snapshot_hash>]
+      - name: Fetch & build Dart VM library
+        if: steps.dartvm_cache.outputs.cache-hit != 'true'
+        run: python dartvm_fetch_build.py ${{ inputs.dart_version }} ${{ inputs.target_os }} ${{ inputs.target_arch }} ${{ inputs.snapshot_hash }}
+
+      # Build blutter through the internal build path of blutter.py (build only,
+      #   does not run blutter since no sample libapp.so is available here)
+      - name: Build blutter
+        shell: python
+        run: |
+          import os
+          import blutter
+          from dartvm_fetch_build import DartLibInfo
+
+          no_analysis = ${{ inputs.no_analysis }}
+          info = DartLibInfo('${{ inputs.dart_version }}', '${{ inputs.target_os }}', '${{ inputs.target_arch }}')
+          input = blutter.BlutterInput('', info, '', True, False, no_analysis)
+          blutter.cmake_blutter(input)
+          assert os.path.isfile(input.blutter_file), 'blutter binary not found: ' + input.blutter_file
+          print('Built: ' + input.blutter_file)
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blutter-${{ matrix.os }}
+          path: bin
+          if-no-files-found: error

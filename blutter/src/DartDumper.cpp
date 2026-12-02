@@ -22,8 +22,31 @@ static std::unordered_map<std::string, std::string> OP_MAP {
 	{ "++", "increment" }, { "--", "decrement" },
 	{ "+", "add" }, { "-", "sub" }, { "*", "mul" }, { "~/", "div" }, { "/", "divf" },
 	{ "%", "mod" },
-	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, {">>", "shar"}, {"<<", "shal"}, {">>", "shr"}
+	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, { ">>", "shar" }, { "<<", "shal" }, { ">>>", "shr" }
 };
+
+// valid chars for IDA name are alphanumeric, '_', '$', '?' and '@' (see NameChars in ida.cfg)
+static std::string makeValidIdaName(const std::string& name)
+{
+	std::string out;
+	out.reserve(name.length());
+	for (auto c : name) {
+		const bool is_alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+		if (is_alnum || c == '_' || c == '$' || c == '?' || c == '@') {
+			out += c;
+		}
+		else if (c == '#' || c == '<' || c == '>' || c == '(' || c == ')' || c == '{' || c == '}') {
+			out += '@';	// brackets and similar
+		}
+		else if (c == ',' || c == '&' || c == '/') {
+			out += '$';	// separators
+		}
+		else {
+			out += '_';
+		}
+	}
+	return out;
+}
 
 static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::string& cls_prefix)
 {
@@ -37,10 +60,6 @@ static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::st
 	if (dartFn.IsStatic() && dartFn.Kind() == DartFunction::NORMAL && periodPos != std::string::npos) {
 		// this one is extension
 		prefix = fnName.substr(0, periodPos + 1);
-		if (prefix.starts_with("_extension#")) {
-			// anonymous extension. '#' is invalid name in IDA.
-			std::replace(prefix.begin(), prefix.end(), '#', '@');
-		}
 		fnName = fnName.substr(periodPos + 1);
 	}
 
@@ -87,28 +106,35 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
 	of << "import ida_funcs\n";
-	of << "import idaapi\n\n";
+	of << "import idaapi\n";
+	of << "import idc\n\n";
+	of << "def set_name(ea, name):\n";
+	of << "\tif not idaapi.set_name(ea, name):\n";
+	of << "\t\tprint('blutter: failed to set name at %#x: %s' % (ea, name))\n\n";
 
 	for (auto lib : app.libs) {
-		std::string lib_prefix = lib->GetName();
+		auto lib_prefix = makeValidIdaName(lib->GetName());
 		for (auto cls : lib->classes) {
+			// Note: cls_prefix must be the raw name. getFunctionName4Ida() uses it for the prefix matching
 			std::string cls_prefix = cls->Name();
+			// mixin application class name is like "_A&_B" ('&' is invalid in IDA name)
+			const auto cls_name = makeValidIdaName(cls_prefix);
 			for (auto dartFn : cls->Functions()) {
 				const auto ep = dartFn->Address();
-				auto name = getFunctionName4Ida(*dartFn, cls_prefix);
+				auto name = makeValidIdaName(getFunctionName4Ida(*dartFn, cls_prefix));
 				const auto fnSize = dartFn->Size();
 				if (fnSize > 0) {
 					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
+				of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_name, name.c_str(), ep);
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_name, name.c_str(), ep);
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_name, name.c_str(), ep);
 					}
 				}
 			}
@@ -118,12 +144,8 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	for (auto& item : app.stubs) {
 		auto stub = item.second;
 		const auto ep = stub->Address();
-		auto name = stub->FullName();
-		std::replace(name.begin(), name.end(), '<', '@');
-		std::replace(name.begin(), name.end(), '>', '@');
-		std::replace(name.begin(), name.end(), ',', '&');
-		std::replace(name.begin(), name.end(), ' ', '_');
-		of << std::format("idaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		auto name = makeValidIdaName(stub->FullName());
+		of << std::format("set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
 		if (stub->Size() == 0)
 			continue;
 		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
@@ -133,21 +155,24 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	// Note: create struct with a lot of member by ida script is very slow
 	//   use header file then adding comment is much faster
 	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
+	// Note: ida_struct module is removed since IDA 8.5/9.0. Use the idc functions only.
+	//   On IDA >= 9, they are compatibility wrappers implemented with ida_typeinf.
 	of << R"CBLOCK(
-import ida_struct
 import os
 def create_Dart_structs():
 	sid1 = idc.get_struc_id("DartThread")
 	if sid1 != idc.BADADDR:
 		return sid1, idc.get_struc_id("DartObjectPool")
 	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
+	if hasattr(idc, 'parse_decls'):
+		idc.parse_decls(hdr_file, idc.PT_FILE)
+	else:
+		idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
 	sid1 = idc.import_type(-1, "DartThread")
 	sid2 = idc.import_type(-1, "DartObjectPool")
-	struc = ida_struct.get_struc(sid2)
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
-		of << "\tida_struct.set_member_cmt(ida_struct.get_member(struc, " << offset << "), '''" << comment << "''', True)\n";
+		of << "\tidc.set_member_cmt(sid2, " << offset << ", '''" << comment << "''', True)\n";
 	}
 	of << "\treturn sid1, sid2\n";
 	of << "thrs, pps = create_Dart_structs()\n";
