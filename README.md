@@ -1,4 +1,7 @@
 # B(l)utter
+
+English | [简体中文](README.zh-CN.md)
+
 Flutter Mobile Application Reverse Engineering Tool by Compiling Dart AOT Runtime
 
 Currently the application supports only Android libapp.so (arm64 only).
