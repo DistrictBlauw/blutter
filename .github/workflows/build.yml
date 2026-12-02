@@ -113,6 +113,9 @@ jobs:
       #   does not run blutter since no sample libapp.so is available here)
       - name: Build blutter
         shell: python
+        env:
+          # "shell: python" runs a temp script, so the repo dir is not on sys.path by default
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           import os
           import blutter
