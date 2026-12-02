@@ -75,8 +75,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build pkg-config libicu-dev
           git clone -b 4.0.2 --depth 1 https://github.com/capstone-engine/capstone.git /tmp/capstone
-          # capstone 4.0.2 declares cmake_minimum_required(2.6), but CMake >= 4.0 removed
-          #   compatibility with < 3.5, so allow configuring anyway
+          # capstone 4.0.2 declares cmake_minimum_required(2.6) and sets some policies to OLD,
+          #   but CMake >= 4.0 removed compatibility with < 3.5 and all OLD behaviors below that
+          sed -i '/cmake_policy(SET CMP.*OLD)/d' /tmp/capstone/CMakeLists.txt
           cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release \
             -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/capstone/build --parallel
@@ -121,7 +122,8 @@ jobs:
           import blutter
           from dartvm_fetch_build import DartLibInfo
 
-          no_analysis = ${{ inputs.no_analysis }}
+          # render the YAML boolean as a Python bool ('true'/'false' -> True/False)
+          no_analysis = '${{ inputs.no_analysis }}' == 'true'
           info = DartLibInfo('${{ inputs.dart_version }}', '${{ inputs.target_os }}', '${{ inputs.target_arch }}')
           input = blutter.BlutterInput('', info, '', True, False, no_analysis)
           blutter.cmake_blutter(input)
