@@ -63,11 +63,26 @@ You can use ```git pull``` to update and run blutter.py with ```--rebuild``` opt
 python3 blutter.py path/to/app/lib/arm64-v8a out_dir --rebuild
 ```
 
+## Building with GitHub Actions
+A GitHub Actions workflow (Windows) is provided in `.github/workflows/build.yml`.
+
+It is triggered manually from the "Actions" tab -> "Build Blutter" -> "Run workflow",
+with the Dart version, target OS/arch and the optional snapshot hash as inputs.
+It fetches and builds the Dart VM static library, then the blutter executable,
+and uploads the whole ```bin/``` directory as the ```blutter-windows``` artifact.
+Download the artifact and extract it into the ```bin/``` directory of your checkout,
+then run blutter.py as usual (keep ```capstone.dll``` and the ```icu*.dll``` next to the exe).
+
+The first build for a Dart version takes a while (compiling the Dart VM).
+Later runs with the same parameters reuse the cached Dart VM library
+and only rebuild the blutter executable itself.
+
 ## Output files
 - **asm/\*** libapp assemblies with symbols
 - **blutter_frida.js** the frida script template for the target application
 - **objs.txt** complete (nested) dump of Object from Object Pool
 - **pp.txt** all Dart objects in Object Pool
+- **addNames.py** + **ida_dart_struct.h** IDA scripts to import the recovered class/function names and the Dart Thread/ObjectPool structs. Run `addNames.py` in IDA via `File -> Script file...` (keep both files in the same directory). They work with IDA 7.5 up to 9.5 and no longer depend on the removed `ida_struct` module.
 
 
 ## Directories
