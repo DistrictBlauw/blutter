@@ -25,11 +25,48 @@ static std::unordered_map<std::string, std::string> OP_MAP {
 	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, {">>", "shar"}, {"<<", "shal"}, {">>", "shr"}
 };
 
+// Characters accepted in identifiers by IDA: the union of NameChars and MangleChars
+// from ida.cfg ($IDADIR/cfg/ida.cfg):
+//   NameChars   = "$?@" + "_0123456789" + "A-Z" + "a-z" (+ CURRENT_CULTURE)
+//   MangleChars = "$:?([.)]" + "@$%?" + "@$%&"
+// Non-ASCII characters are also replaced because NameChars depends on the
+// database culture/encoding.
+static bool isValidIdaNameChar(unsigned char c)
+{
+	if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+		return true;
+	switch (c) {
+	case '$': case '?': case '@': case '_':
+	case ':': case '(': case '[': case '.': case ')': case ']': case '%': case '&':
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Replace characters that IDA rejects in symbol names with '_'.
+// Also prepend '_' if the name is empty or starts with a digit (IDA rejects those).
+static std::string sanitizeName4Ida(const std::string& name)
+{
+	std::string result;
+	result.reserve(name.size() + 1);
+	for (const unsigned char c : name)
+		result.push_back(isValidIdaNameChar(c) ? (char)c : '_');
+	if (result.empty() || (result[0] >= '0' && result[0] <= '9'))
+		result.insert(result.begin(), '_');
+	return result;
+}
+
 static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::string& cls_prefix)
 {
 	auto fnName = dartFn.Name();
 	if (dartFn.IsClosure() && fnName == "<anonymous closure>") {
 		return "_anon_closure";
+	}
+	if (fnName.empty()) {
+		if (dartFn.Kind() == DartFunction::CONSTRUCTOR)
+			return dartFn.IsStatic() ? "factory_ctor" : "ctor";
+		return "_";
 	}
 
 	auto periodPos = fnName.find('.');
@@ -64,8 +101,9 @@ static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::st
 	switch (dartFn.Kind()) {
 	case DartFunction::CONSTRUCTOR: {
 		std::string name = dartFn.IsStatic() ? "factory_ctor" : "ctor";
-		ASSERT(fnName.starts_with(cls_prefix));
-		if (fnName[cls_prefix.length()] == '.') {
+		// Note: ASSERT(fnName.starts_with(cls_prefix)) is compiled out in release builds,
+		//   check the bounds explicitly to avoid out-of-range access on odd names.
+		if (fnName.starts_with(cls_prefix) && fnName.length() > cls_prefix.length() && fnName[cls_prefix.length()] == '.') {
 			name += '_';
 			name += &fnName[cls_prefix.length() + 1];
 		}
@@ -87,7 +125,15 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
 	of << "import ida_funcs\n";
-	of << "import idaapi\n\n";
+	of << "import ida_name\n";
+	of << "import ida_ua\n";
+	of << "import ida_auto\n";
+	of << "import idc\n";
+	of << "import os\n\n";
+	// Make sure the autoanalysis is finished before touching functions/operands.
+	// This matters when the script is run headlessly (idat -A -S ...), where the
+	// script can start before autoanalysis has completed.
+	of << "ida_auto.auto_wait()\n\n";
 
 	for (auto lib : app.libs) {
 		std::string lib_prefix = lib->GetName();
@@ -96,19 +142,22 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 			for (auto dartFn : cls->Functions()) {
 				const auto ep = dartFn->Address();
 				auto name = getFunctionName4Ida(*dartFn, cls_prefix);
+				const auto fullName = sanitizeName4Ida(std::format("{}_{}::{}_{:x}", lib_prefix, cls_prefix, name, ep));
 				const auto fnSize = dartFn->Size();
 				if (fnSize > 0) {
 					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
+				// SN_NODUMMY makes IDA prepend '_' when the name begins with a dummy
+				// prefix (e.g. "sub_", "loc_", "byte_"), otherwise set_name fails.
+				of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NODUMMY)\n", ep, fullName);
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}_miss\", ida_name.SN_NODUMMY)\n", payloadAddr, fullName);
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}_check\", ida_name.SN_NODUMMY)\n", morphicAddr, fullName);
 					}
 				}
 			}
@@ -119,11 +168,13 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		auto stub = item.second;
 		const auto ep = stub->Address();
 		auto name = stub->FullName();
+		// keep some readability for type names (e.g. IsType_Map<String, int?>_Stub)
 		std::replace(name.begin(), name.end(), '<', '@');
 		std::replace(name.begin(), name.end(), '>', '@');
 		std::replace(name.begin(), name.end(), ',', '&');
 		std::replace(name.begin(), name.end(), ' ', '_');
-		of << std::format("idaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		const auto fullName = sanitizeName4Ida(std::format("{}_{:x}", name, ep));
+		of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NODUMMY)\n", ep, fullName);
 		if (stub->Size() == 0)
 			continue;
 		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
@@ -132,22 +183,26 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 
 	// Note: create struct with a lot of member by ida script is very slow
 	//   use header file then adding comment is much faster
+	// Note: ida_struct was removed in IDA 9.0; use the idc compatibility helpers instead
+	//   (they are implemented on top of ida_typeinf/ida_name on IDA 9.x, and remain
+	//   available on older versions). The clang type parser is the default since IDA 9.5.
 	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
 	of << R"CBLOCK(
-import ida_struct
-import os
 def create_Dart_structs():
 	sid1 = idc.get_struc_id("DartThread")
 	if sid1 != idc.BADADDR:
 		return sid1, idc.get_struc_id("DartObjectPool")
 	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
+	err = idc.parse_decls(hdr_file, idc.PT_FILE)
+	if err:
+		print(f"Failed to parse {hdr_file}: {err} errors")
 	sid1 = idc.import_type(-1, "DartThread")
 	sid2 = idc.import_type(-1, "DartObjectPool")
-	struc = ida_struct.get_struc(sid2)
+	if sid1 == idc.BADADDR or sid2 == idc.BADADDR:
+		print("Failed to import DartThread/DartObjectPool")
 )CBLOCK";
 	for (const auto& [offset, comment] : comments) {
-		of << "\tida_struct.set_member_cmt(ida_struct.get_member(struc, " << offset << "), '''" << comment << "''', True)\n";
+		of << "\tidc.set_member_cmt(sid2, " << offset << ", '''" << comment << "''', 1)\n";
 	}
 	of << "\treturn sid1, sid2\n";
 	of << "thrs, pps = create_Dart_structs()\n";
@@ -164,29 +219,36 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 
 	const auto max_offset = GetThreadMaxOffset();
 	auto padNo = 0;
+	// Note: use "long long" instead of "__int64" so the header is accepted by both
+	//   the legacy type parser and the clang type parser (default since IDA 9.5)
 	of << "typedef struct DartThread {\n";
 	for (intptr_t i = 0; i <= max_offset; i += 8) {
 		auto& name = GetThreadOffsetName((int)i);
 		if (name.empty()) {
-			of << "\t__int64 pad" << std::hex << padNo << ";\n";
+			of << "\tlong long pad" << std::hex << padNo << ";\n";
 			padNo++;
 		}
 		else {
-			of << "\t__int64 " << name << ";\n";
+			of << "\tlong long " << name << ";\n";
 		}
 	}
 	of << "} DartThread;\n";
 
 	of << "typedef struct DartObjectPool {\n";
-	of << "\t__int64 pad0;\n";
-	of << "\t__int64 pad1;\n";
+	of << "\tlong long pad0;\n";
+	of << "\tlong long pad1;\n";
 
 	std::vector<std::pair<intptr_t, std::string>> comments;
 	const auto& pool = app.GetObjectPool();
 	intptr_t num = pool.Length();
 
 	auto& obj = dart::Object::Handle();
-	for (intptr_t i = num - 1; i >= 0; i--) {
+	// Keep entries in ascending index order: Dart lays out ObjectPool entries as
+	//   element_offset(i) = data_offset + sizeof(Entry) * i
+	// and OffsetFromIndex(i) + 1 == element_offset(i), so the C struct member offset
+	// (16 + 8 * i after pad0/pad1) matches the offset embedded in the member name and
+	// used by set_member_cmt()/op_stroff().
+	for (intptr_t i = 0; i < num; i++) {
 		// the Dart Code access ObjectPool with offset that is not subtract by kHeapObjectTag (1)
 		//   so we have to add 1 to make the offset same as offset in the code
 		intptr_t offset = dart::ObjectPool::OffsetFromIndex(i) + 1;
@@ -234,7 +296,7 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 			name = std::format("RAW_{:#x}_{:#x}", pool.RawValueAt(i), offset);
 		}
 
-		of << "\t__int64 " << name << ";\n";
+		of << "\tlong long " << name << ";\n";
 	}
 
 	of << "} DartObjectPool;\n";
@@ -246,7 +308,6 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 {
 	Disassembler disasmer;
 
-	of << "import ida_ua\n";
 	of << "insn = ida_ua.insn_t()\n";
 
 	for (auto lib : app.libs) {
