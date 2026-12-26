@@ -121,7 +121,7 @@ struct VarInteger : public VarValue {
 struct VarDouble : public VarValue {
 	explicit VarDouble(double val, ValueType doubleTypeId = dart::kDoubleCid) : VarValue(dart::kDoubleCid, true), doubleTypeId(doubleTypeId), val(val) {}
 	explicit VarDouble(ValueType doubleTypeId = dart::kDoubleCid) : VarValue(dart::kDoubleCid, false), doubleTypeId(doubleTypeId), val(0.0) {}
-	virtual std::string ToString() { return std::to_string(val); }
+	virtual std::string ToString() { return std::format("{}", val); }
 
 	ValueType doubleTypeId;
 	double val;
@@ -213,10 +213,10 @@ struct VarGrowableArray : public VarValue {
 };
 
 struct VarUnlinkedCall : public VarValue {
-	explicit VarUnlinkedCall(DartStub& stub) : VarValue(dart::kUnlinkedCallCid, true), stub(stub) {}
-	virtual std::string ToString() { return std::format("UnlinkedCall_{:#x}", stub.Address()); }
+	explicit VarUnlinkedCall(DartFnBase& target) : VarValue(dart::kUnlinkedCallCid, true), target(target) {}
+	virtual std::string ToString() { return std::format("UnlinkedCall_{:#x}", target.Address()); }
 
-	DartStub& stub;
+	DartFnBase& target;
 };
 
 // object instance

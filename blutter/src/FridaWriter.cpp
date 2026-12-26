@@ -13,6 +13,7 @@ void FridaWriter::Create(const char* filename)
 	std::filesystem::copy_file(FRIDA_TEMPLATE_DIR "/frida.template.js", filename, std::filesystem::copy_options::overwrite_existing);
 
 	std::ofstream of(filename, std::ios_base::app);
+	of.exceptions(std::ios::failbit | std::ios::badbit);
 
 	of << "const ClassIdTagPos = " << kUntaggedObjectClassIdTagPos << ";\n";
 	of << std::format("const ClassIdTagMask = {:#x};\n", (1 << dart::UntaggedObject::kClassIdTagSize) - 1);
@@ -156,4 +157,5 @@ void FridaWriter::Create(const char* filename)
 		}
 	}
 	of << "];\n";
+	of.close();
 }

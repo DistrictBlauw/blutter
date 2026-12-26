@@ -97,8 +97,7 @@ static VarValue* getPoolObject(DartApp& app, intptr_t offset, A64::Register dstR
 		case dart::kFieldCid: {
 			const auto& field = dart::Field::Cast(obj);
 			auto dartCls = app.GetClass(field.Owner().untag()->id());
-			auto dartField = dartCls->FindField(field.TargetOffset());
-			//auto dartField = app.GetStaticField(field.TargetOffset());
+			auto dartField = dartCls->FindField(field.TargetOffset(), field.is_static());
 			ASSERT(dartField);
 			return new VarField(*dartField);
 		}
@@ -138,11 +137,17 @@ static VarValue* getPoolObject(DartApp& app, intptr_t offset, A64::Register dstR
 		case dart::kSentinelCid:
 			return new VarSentinel();
 		case dart::kUnlinkedCallCid: {
-			intptr_t idx = dart::ObjectPool::IndexFromOffset(offset + 8);
-			ASSERT(pool.TypeAt(idx) == dart::ObjectPool::EntryType::kImmediate);
-			auto imm = pool.RawValueAt(idx);
-			auto dartFn = app.GetFunction(imm - app.base());
-			return new VarUnlinkedCall(*dartFn->AsStub());
+			const auto next = idx + 1;
+			if (next >= pool.Length())
+				return new VarExpression("UnlinkedCall [missing target]", dart::kUnlinkedCallCid);
+			const auto targetType = pool.TypeAt(next);
+			if (targetType == dart::ObjectPool::EntryType::kTaggedObject)
+				return new VarExpression("UnlinkedCall [tagged target]", dart::kUnlinkedCallCid);
+			if (targetType != dart::ObjectPool::EntryType::kImmediate)
+				return new VarExpression("UnlinkedCall [unknown target type]", dart::kUnlinkedCallCid);
+			if (auto target = app.GetFunction(pool.RawValueAt(next) - app.base()))
+				return new VarUnlinkedCall(*target);
+			return new VarExpression("UnlinkedCall [unknown function]", dart::kUnlinkedCallCid);
 		}
 		case dart::kSubtypeTestCacheCid:
 			return new VarSubtypeTestCache();
@@ -328,7 +333,7 @@ private:
 		asm_text.callAddress = callAddress;
 	}
 
-	ObjectPoolInstr getObjectPoolInstruction(AsmIterator& insn);
+	ObjectPoolInstr getObjectPoolInstruction(AsmIterator& insn, bool allowStore = false);
 	void printInsnException(InsnException& e);
 
 	AnalyzedFnData* fnInfo;
@@ -366,7 +371,7 @@ static const AsmMatcherFn matcherFns[] = {
 	&FunctionAnalyzer::processLoadStore,
 };
 
-FunctionAnalyzer::ObjectPoolInstr FunctionAnalyzer::getObjectPoolInstruction(AsmIterator& insn)
+FunctionAnalyzer::ObjectPoolInstr FunctionAnalyzer::getObjectPoolInstruction(AsmIterator& insn, bool allowStore)
 {
 	int64_t offset = 0;
 	bool isWrite = false;
@@ -453,7 +458,7 @@ FunctionAnalyzer::ObjectPoolInstr FunctionAnalyzer::getObjectPoolInstruction(Asm
 				dstReg = A64::Register{ insn.ops(0).reg };
 				++insn;
 			}
-			if (insn.id() == ARM64_INS_STR && insn.ops(1).mem.base == CSREG_DART_PP && insn.ops(1).mem.index == offset_reg) {
+			else if (insn.id() == ARM64_INS_STR && insn.ops(1).mem.base == CSREG_DART_PP && insn.ops(1).mem.index == offset_reg) {
 				dstReg = A64::Register{ insn.ops(0).reg };
 				++insn;
 				isWrite = true;
@@ -470,12 +475,12 @@ FunctionAnalyzer::ObjectPoolInstr FunctionAnalyzer::getObjectPoolInstruction(Asm
 		}
 	}
 
-	if (!dstReg.IsSet()) {
+	if (!dstReg.IsSet() || (isWrite && !allowStore)) {
 		return ObjectPoolInstr{};
 	}
 
+	auto val = isWrite ? nullptr : getPoolObject(app, offset, dstReg);
 	setAsmTextDataPool(marker.Take(), offset);
-	auto val = getPoolObject(app, offset, dstReg);
 	return ObjectPoolInstr{ dstReg, VarItem{VarStorage::NewPool((int)offset), val}, isWrite };
 }
 
@@ -1624,7 +1629,7 @@ void FunctionAnalyzer::handleArgumentsDescriptorTypeArguments(AsmIterator& insn)
 		++insn;
 
 		const auto objPoolInstr = getObjectPoolInstruction(insn);
-		INSN_ASSERT(objPoolInstr.item.ValueTypeId() == dart::kTypeArgumentsCid);
+		INSN_ASSERT(objPoolInstr.IsSet() && objPoolInstr.item.ValueTypeId() == dart::kTypeArgumentsCid);
 		// TODO: make this function type parameter to extends from this value
 		//objPoolInstr.item.Get<VarTypeArgument>();
 		fnInfo->State()->ClearRegister(objPoolInstr.dstReg);
@@ -2346,7 +2351,7 @@ std::unique_ptr<SetupParametersInstr> FunctionAnalyzer::processPrologueParameter
 std::unique_ptr<ILInstr> FunctionAnalyzer::processObjectPoolInstr(AsmIterator& insn)
 {
 	const auto ins0_addr = insn.address();
-	auto objPoolInstr = getObjectPoolInstruction(insn);
+	auto objPoolInstr = getObjectPoolInstruction(insn, /*allowStore=*/true);
 	if (objPoolInstr.IsSet()) {
 		if (objPoolInstr.isWrite) {
 			return std::make_unique<StoreObjectPoolInstr>(insn.Wrap(ins0_addr), objPoolInstr.dstReg, objPoolInstr.item.storage.offset);
@@ -2418,15 +2423,22 @@ std::unique_ptr<LoadValueInstr> FunctionAnalyzer::processLoadValueNoObjectPoolIn
 
 std::unique_ptr<LoadValueInstr> FunctionAnalyzer::processLoadValueInstr(AsmIterator& insn)
 {
-	// load from object pool is also LoadValue
-	auto il = processObjectPoolInstr(insn);
-	if (il != nullptr) {
-		if (il->Kind() != ILInstr::LoadValue)
+	// A pool store may start with MOV/MOVK. Reject the whole sequence, not just STR.
+	{
+		InsnMarker storeMarker(insn);
+		const auto poolInstr = getObjectPoolInstruction(insn, /*allowStore=*/true);
+		if (poolInstr.isWrite)
 			return nullptr;
-		return std::unique_ptr<LoadValueInstr>((LoadValueInstr*)il.release());
 	}
-
-	return processLoadValueNoObjectPoolInstr(insn);
+	InsnMarker marker(insn);
+	auto il = processObjectPoolInstr(insn);
+	if (il && il->Kind() != ILInstr::LoadValue)
+		return nullptr;
+	auto load = il ? std::unique_ptr<LoadValueInstr>(static_cast<LoadValueInstr*>(il.release()))
+	               : processLoadValueNoObjectPoolInstr(insn);
+	if (load)
+		marker.Take();
+	return load;
 }
 
 std::unique_ptr<ClosureCallInstr> FunctionAnalyzer::processClosureCallInstr(AsmIterator& insn)
@@ -2629,7 +2641,8 @@ std::unique_ptr<GdtCallInstr> FunctionAnalyzer::processGdtCallInstr(AsmIterator&
 			INSN_ASSERT(insn.id() == ARM64_INS_ADD);
 			INSN_ASSERT(insn.ops(2).type == ARM64_OP_REG && insn.ops(2).reg == CSREG_DART_TMP2);
 
-			auto il_loadImm = reinterpret_cast<LoadValueInstr*>(fnInfo->LastIL());
+			INSN_ASSERT(!fnInfo->il_insns.empty() && fnInfo->LastIL()->Kind() == ILInstr::LoadValue);
+			auto il_loadImm = static_cast<LoadValueInstr*>(fnInfo->LastIL());
 			INSN_ASSERT(il_loadImm->val.Storage().IsImmediate());
 			INSN_ASSERT(il_loadImm->dstReg == A64::TMP2_REG);
 			offset = il_loadImm->val.Get<VarInteger>()->Value();
@@ -3044,15 +3057,14 @@ std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadFieldTableInstr(AsmIterato
 			INSN_ASSERT(insn.ops(0).reg == result_reg);
 			++insn;
 
+			const auto loadStaticInstrEnd = insn.Current();
 			// load Sentinel from PP to check if this field is initialized?
 			const auto objPoolInstr = getObjectPoolInstruction(insn);
 			if (!objPoolInstr.IsSet() || objPoolInstr.dstReg != A64::TMP_REG || objPoolInstr.item.ValueTypeId() != dart::kSentinelCid) {
-				// this is just load static field (same as global variable). cannot find the owner
+				// Leave the unrelated pool instruction for the next matcher.
+				insn.SetCurrent(loadStaticInstrEnd);
 				return std::make_unique<LoadStaticFieldInstr>(insn.Wrap(marker.Take()), dstReg, field_offset);
 			}
-
-			// save current instruction to move forward and check if there are extra instructions for checking
-			const auto loadStaicInstr_endIns = insn.Current();
 
 			// if any condition is not met, fallback to just load static field
 			INSN_ASSERT(insn.id() == ARM64_INS_CMP);
@@ -3130,7 +3142,7 @@ std::unique_ptr<ILInstr> FunctionAnalyzer::processLoadFieldTableInstr(AsmIterato
 			}
 
 			// this one might be for if/else when Static field is not initialized
-			insn.SetCurrent(loadStaicInstr_endIns);
+			insn.SetCurrent(loadStaticInstrEnd);
 			return std::make_unique<LoadStaticFieldInstr>(insn.Wrap(marker.Take()), dstReg, field_offset);
 		}
 	}

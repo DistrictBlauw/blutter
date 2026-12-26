@@ -179,8 +179,10 @@ public:
 		DartAbstractType* type;
 	};
 	struct OptionalParameter : public Parameter {
-		OptionalParameter(std::string name, DartAbstractType* type, void* defaultValue) : Parameter(std::move(name), type), defaultValue(defaultValue) {}
+		OptionalParameter(std::string name, DartAbstractType* type, void* defaultValue, bool isRequired)
+			: Parameter(std::move(name), type), isRequired(isRequired), defaultValue(defaultValue) {}
 
+		bool isRequired;
 		// Note: parameter default value is compiled into ObjectPool and code
 		void* defaultValue;
 	};

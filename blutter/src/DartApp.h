@@ -3,6 +3,7 @@
 #include "DartClass.h"
 #include "DartFunction.h"
 #include "DartStub.h"
+#include "ElfHelper.h"
 #include <unordered_map>
 
 class DartApp
@@ -17,7 +18,8 @@ public:
 
 	void LoadInfo();
 
-	intptr_t base() const { return (intptr_t)lib_base; }
+	intptr_t base() const { return reinterpret_cast<intptr_t>(libInfo.lib); }
+	size_t mapped_size() const { return libInfo.mapped_size; }
 	uint32_t offset(intptr_t addr) const { return (uint32_t)(addr - base()); }
 	uintptr_t heap_base() const { return heap_base_; }
 
@@ -43,11 +45,9 @@ private:
 	void loadFromObjectPool();
 	void walkObject(dart::Object& obj); // to check field types from existed object
 
-	const void* lib_base;
-	const uint8_t* vm_snapshot_data;
-	const uint8_t* vm_snapshot_instructions;
-	const uint8_t* isolate_snapshot_data;
-	const uint8_t* isolate_snapshot_instructions;
+	// Keep the snapshots mapped until after VM shutdown and member destruction.
+	LibAppInfo libInfo;
+	std::string input_sha256;
 
 	dart::Isolate* isolate;
 	uintptr_t heap_base_;

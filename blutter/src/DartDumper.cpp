@@ -6,7 +6,8 @@
 #include <ranges>
 #include <iostream>
 #include <sstream>
-#include <numeric>
+#include <iterator>
+#include <type_traits>
 #include "Disassembler.h"
 #include "DartThreadInfo.h"
 #include "CodeAnalyzer.h"
@@ -22,14 +23,14 @@ static std::unordered_map<std::string, std::string> OP_MAP {
 	{ "++", "increment" }, { "--", "decrement" },
 	{ "+", "add" }, { "-", "sub" }, { "*", "mul" }, { "~/", "div" }, { "/", "divf" },
 	{ "%", "mod" },
-	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, {">>", "shar"}, {"<<", "shal"}, {">>", "shr"}
+	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, {">>", "shar"}, {"<<", "shal"}, {">>>", "shr"}
 };
 
 // Characters accepted in identifiers by IDA: the union of NameChars and MangleChars
 // from ida.cfg ($IDADIR/cfg/ida.cfg):
 //   NameChars   = "$?@" + "_0123456789" + "A-Z" + "a-z" (+ CURRENT_CULTURE)
 //   MangleChars = "$:?([.)]" + "@$%?" + "@$%&"
-// Non-ASCII characters are also replaced because NameChars depends on the
+// Non-ASCII characters are encoded because NameChars depends on the
 // database culture/encoding.
 static bool isValidIdaNameChar(unsigned char c)
 {
@@ -50,8 +51,12 @@ static std::string sanitizeName4Ida(const std::string& name)
 {
 	std::string result;
 	result.reserve(name.size() + 1);
-	for (const unsigned char c : name)
-		result.push_back(isValidIdaNameChar(c) ? (char)c : '_');
+	for (const unsigned char c : name) {
+		if (c >= 0x80)
+			result += std::format("_x{:02x}", c);
+		else
+			result.push_back(isValidIdaNameChar(c) ? (char)c : '_');
+	}
 	if (result.empty() || (result[0] >= '0' && result[0] <= '9'))
 		result.insert(result.begin(), '_');
 	return result;
@@ -79,6 +84,8 @@ static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::st
 			std::replace(prefix.begin(), prefix.end(), '#', '@');
 		}
 		fnName = fnName.substr(periodPos + 1);
+		if (fnName.empty())
+			return prefix + "_";
 	}
 
 	if (OP_MAP.contains(fnName)) {
@@ -123,17 +130,16 @@ static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::st
 void DartDumper::Dump4Ida(std::filesystem::path outDir)
 {
 	std::filesystem::create_directory(outDir);
-	std::ofstream of((outDir / "addNames.py").string());
-	of << "import ida_funcs\n";
-	of << "import ida_name\n";
-	of << "import ida_ua\n";
-	of << "import ida_auto\n";
-	of << "import idc\n";
-	of << "import os\n\n";
-	// Make sure the autoanalysis is finished before touching functions/operands.
-	// This matters when the script is run headlessly (idat -A -S ...), where the
-	// script can start before autoanalysis has completed.
-	of << "ida_auto.auto_wait()\n\n";
+	// Keep the Python compilation unit small. The header carries non-executable
+	// records in C++ line comments, so it remains independently parseable.
+	std::ofstream of(outDir / "ida_dart_struct.h");
+	of.exceptions(std::ios::failbit | std::ios::badbit);
+	of << "//# BLUTTER_INPUT " << app.input_sha256 << '\n';
+	DumpStructHeaderFile(of);
+	of << "//# BLUTTER_DATA\n";
+	const auto symbol = [&of](uint64_t addr, int64_t size, const std::string& name) {
+		of << "//#F " << addr << ' ' << size << ' ' << name << '\n';
+	};
 
 	for (auto lib : app.libs) {
 		std::string lib_prefix = lib->GetName();
@@ -143,22 +149,14 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				const auto ep = dartFn->Address();
 				auto name = getFunctionName4Ida(*dartFn, cls_prefix);
 				const auto fullName = sanitizeName4Ida(std::format("{}_{}::{}_{:x}", lib_prefix, cls_prefix, name, ep));
-				const auto fnSize = dartFn->Size();
-				if (fnSize > 0) {
-					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
-				}
-				// SN_NODUMMY makes IDA prepend '_' when the name begins with a dummy
-				// prefix (e.g. "sub_", "loc_", "byte_"), otherwise set_name fails.
-				of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NODUMMY)\n", ep, fullName);
+				symbol(ep, dartFn->Size(), fullName);
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
-					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("ida_name.set_name({:#x}, \"{}_miss\", ida_name.SN_NODUMMY)\n", payloadAddr, fullName);
-					}
-					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("ida_name.set_name({:#x}, \"{}_check\", ida_name.SN_NODUMMY)\n", morphicAddr, fullName);
-					}
+					if (payloadAddr != 0 && payloadAddr != ep)
+						symbol(payloadAddr, 0, fullName + "_miss");
+					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr)
+						symbol(morphicAddr, 0, fullName + "_check");
 				}
 			}
 		}
@@ -174,48 +172,43 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		std::replace(name.begin(), name.end(), ',', '&');
 		std::replace(name.begin(), name.end(), ' ', '_');
 		const auto fullName = sanitizeName4Ida(std::format("{}_{:x}", name, ep));
-		of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NODUMMY)\n", ep, fullName);
-		if (stub->Size() == 0)
+		symbol(ep, stub->Size(), fullName);
+	}
+
+	// Keep arbitrary object text out of Python string literals.
+	const auto& pool = app.GetObjectPool();
+	auto& obj = dart::Object::Handle();
+	constexpr char digits[] = "0123456789abcdef";
+	for (intptr_t i = 0; i < pool.Length(); i++) {
+		if (pool.TypeAt(i) != dart::ObjectPool::EntryType::kTaggedObject)
 			continue;
-		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
+		obj = pool.ObjectAt(i);
+		if (obj.IsUnlinkedCall())
+			continue;
+		const auto comment = ObjectToString(obj);
+		if (comment.empty())
+			continue;
+		of << "//#C " << (dart::ObjectPool::OffsetFromIndex(i) + 1) << ' ';
+		for (unsigned char byte : comment)
+			of << digits[byte >> 4] << digits[byte & 15];
+		of << '\n';
 	}
-
-
-	// Note: create struct with a lot of member by ida script is very slow
-	//   use header file then adding comment is much faster
-	// Note: ida_struct was removed in IDA 9.0; use the idc compatibility helpers instead
-	//   (they are implemented on top of ida_typeinf/ida_name on IDA 9.x, and remain
-	//   available on older versions). The clang type parser is the default since IDA 9.5.
-	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
-	of << R"CBLOCK(
-def create_Dart_structs():
-	sid1 = idc.get_struc_id("DartThread")
-	if sid1 != idc.BADADDR:
-		return sid1, idc.get_struc_id("DartObjectPool")
-	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	err = idc.parse_decls(hdr_file, idc.PT_FILE)
-	if err:
-		print(f"Failed to parse {hdr_file}: {err} errors")
-	sid1 = idc.import_type(-1, "DartThread")
-	sid2 = idc.import_type(-1, "DartObjectPool")
-	if sid1 == idc.BADADDR or sid2 == idc.BADADDR:
-		print("Failed to import DartThread/DartObjectPool")
-)CBLOCK";
-	for (const auto& [offset, comment] : comments) {
-		of << "\tidc.set_member_cmt(sid2, " << offset << ", '''" << comment << "''', 1)\n";
-	}
-	of << "\treturn sid1, sid2\n";
-	of << "thrs, pps = create_Dart_structs()\n";
-
-	of << "print('Applying Thread and Object Pool struct')\n";
+	of << "//#OPERANDS\n";
 	applyStruct4Ida(of);
+	of << "//#END\n";
+	of.close();
 
-	of << "print('Script finished!')\n";
+	static constexpr char importer[] =
+#include "ida_import.inc"
+	;
+	std::ofstream script(outDir / "addNames.py");
+	script.exceptions(std::ios::failbit | std::ios::badbit);
+	script << "# BLUTTER_INPUT " << app.input_sha256 << '\n' << importer;
+	script.close();
 }
 
-std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(std::string outFile)
+void DartDumper::DumpStructHeaderFile(std::ostream& of)
 {
-	std::ofstream of(outFile);
 
 	const auto max_offset = GetThreadMaxOffset();
 	auto padNo = 0;
@@ -238,7 +231,6 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 	of << "\tlong long pad0;\n";
 	of << "\tlong long pad1;\n";
 
-	std::vector<std::pair<intptr_t, std::string>> comments;
 	const auto& pool = app.GetObjectPool();
 	intptr_t num = pool.Length();
 
@@ -259,28 +251,30 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 			obj = pool.ObjectAt(i);
 			if (obj.IsUnlinkedCall()) {
 				// since Dart 3.10, target type might be kTaggedObject
-				auto unlinkTargetType = pool.TypeAt(i + 1);
-				if (unlinkTargetType == dart::ObjectPool::EntryType::kImmediate) {
+				if (i + 1 >= num) {
+					name = std::format("UnlinkedCall_{:#x}_missing", offset);
+				}
+				else if (pool.TypeAt(i + 1) == dart::ObjectPool::EntryType::kImmediate) {
 					const auto imm = pool.RawValueAt(i + 1);
 					auto dartFn = app.GetFunction(imm - app.base());
 					if (dartFn != nullptr) {
-						name = std::format("UnlinkedCall_{:#x}_{:#x}", offset, dartFn->Address(), offset);
+						name = std::format("UnlinkedCall_{:#x}_{:#x}", offset, dartFn->Address());
 					}
 					else {
 						name = std::format("UnlinkedCall_{:#x}_unknown", offset);
 					}
 				}
+				else if (pool.TypeAt(i + 1) == dart::ObjectPool::EntryType::kTaggedObject) {
+					// A tagged object is not an address in the mapped ELF.
+					name = std::format("UnlinkedCall_{:#x}_tagged", offset);
+				}
 				else {
-					ASSERT(unlinkTargetType == dart::ObjectPool::EntryType::kTaggedObject);
-					const auto imm = pool.RawValueAt(i + 1);
-					name = std::format("UnlinkedCall_{:#x}_tagged_{:#x}", offset, imm - app.base());
+					name = std::format("UnlinkedCall_{:#x}_unknown", offset);
 				}
 			}
 			else {
 				// TODO: more meaningful variable name
 				name = std::format("Obj_{:#x}", offset);
-				auto comment = ObjectToString(obj);
-				comments.push_back(std::make_pair(offset, comment));
 			}
 		}
 		else if (objType == dart::ObjectPool::EntryType::kImmediate) {
@@ -299,16 +293,12 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 		of << "\tlong long " << name << ";\n";
 	}
 
-	of << "} DartObjectPool;\n";
-
-	return comments;
+	of << "} DartObjectPool;\n" << std::dec;
 }
 
 void DartDumper::applyStruct4Ida(std::ostream& of)
 {
 	Disassembler disasmer;
-
-	of << "insn = ida_ua.insn_t()\n";
 
 	for (auto lib : app.libs) {
 		if (lib->isInternal)
@@ -319,29 +309,27 @@ void DartDumper::applyStruct4Ida(std::ostream& of)
 				if (dartFn->PayloadSize() == 0)
 					continue;
 
-				auto insns = disasmer.Disasm((uint8_t*)dartFn->PayloadAddress() + app.base(), dartFn->PayloadSize(), dartFn->Address());
+				// The normal entry can follow the start of the payload. Capstone's PC must
+				// describe the first byte we actually pass, including any entry checks.
+				const auto payload = dartFn->PayloadAddress();
+				auto insns = disasmer.Disasm(reinterpret_cast<const uint8_t*>(app.base() + payload), dartFn->PayloadSize(), payload);
 
-				for (uint32_t i = 0; i < insns.Count(); i++) {
-					auto insn = insns.At(i);
-					const auto op_count = insn.op_count();
-
-					for (uint8_t j = 0; j < op_count; j++) {
-						auto reg = ARM64_REG_INVALID;
-						if (insn.ops[j].type == ARM64_OP_REG)
-							reg = insn.ops[j].reg;
-						else if (insn.ops[j].type == ARM64_OP_MEM)
-							reg = insn.ops[j].mem.base;
-						if (reg == CSREG_DART_THR) {
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", thrs, 0)\n";
-							break;
-						}
-						else if (reg == CSREG_DART_PP) {
-							// TODO: if it is not MEM operand, reg cannot be struct offset
-							of << "ida_ua.decode_insn(insn, " << insn.address() << ")\n";
-							of << "idc.op_stroff(insn, " << (int)j << ", pps, 0)\n";
-							break;
-						}
+				// AsmInstruction advances past NOPs. Walk the raw array instead, including
+				// the case where the final instruction is a padding NOP.
+				for (size_t i = 0; i < insns.Count(); i++) {
+					const auto& insn = *insns.Ptr(i);
+					if (insn.size != 4 || !insn.detail || insn.detail->arm64.writeback)
+						continue;
+					const auto& arm = insn.detail->arm64;
+					for (int j = 0; j < arm.op_count; j++) {
+						const auto& op = arm.operands[j];
+						if (op.type != ARM64_OP_MEM || op.mem.index != ARM64_REG_INVALID || op.mem.disp < 0)
+							continue;
+						if (op.mem.base != CSREG_DART_THR && op.mem.base != CSREG_DART_PP)
+							continue;
+						of << std::format("//#R {} {} {} {} {:02x}{:02x}{:02x}{:02x}\n", insn.address, j,
+							op.mem.base == CSREG_DART_THR ? "X26" : "X27", op.mem.disp,
+							insn.bytes[0], insn.bytes[1], insn.bytes[2], insn.bytes[3]);
 					}
 				}
 			}
@@ -372,6 +360,7 @@ void DartDumper::DumpCode(const char* out_dir)
 
 		auto out_file = dartLib->CreatePath(out_dir);
 		std::ofstream of(out_file);
+		of.exceptions(std::ios::failbit | std::ios::badbit);
 		dartLib->PrintCommentInfo(of);
 
 		for (auto dartCls : dartLib->classes) {
@@ -458,6 +447,7 @@ void DartDumper::DumpCode(const char* out_dir)
 
 			dartCls->PrintFoot(of);
 		}
+		of.close();
 	}
 }
 
@@ -481,55 +471,38 @@ std::string DartDumper::ObjectToString(dart::Object& obj, bool simpleForm, bool 
 		//dart::kTypedDataInt32ArrayCid;
 		auto& arr = dart::TypedData::Cast(obj);
 		const auto arr_len = arr.Length();
-		auto ptr = arr.DataAddr(0);
 		std::string txt;
 		if (arr_len > 0) {
+			auto ptr = arr.DataAddr(0);
+			auto append = [&]<typename T>(T) {
+				auto data = reinterpret_cast<const T*>(ptr);
+				txt += '[';
+				for (intptr_t i = 0; i < arr_len; ++i) {
+					if (i) txt += ", ";
+					if constexpr (std::is_integral_v<T>)
+						std::format_to(std::back_inserter(txt), "{:#x}", data[i]);
+					else
+						std::format_to(std::back_inserter(txt), "{}", data[i]);
+				}
+			};
 			switch (arr.ElementType()) {
-#define ACCUMLATE(type) { \
-	auto data = (type*)ptr; \
-	txt = std::accumulate(data + 1, data + arr_len, std::format("[{:#x}", data[0]), [](std::string x, type y) { return x + ", " + std::format("{:#x}", y); } ); \
-}
-			case dart::kInt8ArrayElement:
-				ACCUMLATE(int8_t);
-				break;
+			case dart::kInt8ArrayElement: append(int8_t{}); break;
 			case dart::kUint8ArrayElement:
-			case dart::kUint8ClampedArrayElement:
-				ACCUMLATE(uint8_t);
-				break;
-			case dart::kInt16ArrayElement:
-				ACCUMLATE(int16_t);
-				break;
-			case dart::kUint16ArrayElement:
-				ACCUMLATE(uint16_t);
-				break;
-			case dart::kInt32ArrayElement:
-				ACCUMLATE(int32_t);
-				break;
-			case dart::kUint32ArrayElement:
-				ACCUMLATE(uint32_t);
-				break;
-			case dart::kInt64ArrayElement:
-				ACCUMLATE(int64_t);
-				break;
-			case dart::kUint64ArrayElement:
-				ACCUMLATE(uint64_t);
-				break;
-#undef ACCUMLATE
-#define ACCUMLATE(type) { \
-	auto data = (type*)ptr; \
-	txt = std::accumulate(data + 1, data + arr_len, std::format("[{}", data[0]), [](std::string x, type y) { return x + ", " + std::format("{}", y); } ); \
-}
-			case dart::kFloat32ArrayElement:
-				ACCUMLATE(float);
-				break;
-			case dart::kFloat64ArrayElement:
-				ACCUMLATE(double);
-				break;
-#undef ACCUMLATE
+			case dart::kUint8ClampedArrayElement: append(uint8_t{}); break;
+			case dart::kInt16ArrayElement: append(int16_t{}); break;
+			case dart::kUint16ArrayElement: append(uint16_t{}); break;
+			case dart::kInt32ArrayElement: append(int32_t{}); break;
+			case dart::kUint32ArrayElement: append(uint32_t{}); break;
+			case dart::kInt64ArrayElement: append(int64_t{}); break;
+			case dart::kUint64ArrayElement: append(uint64_t{}); break;
+			case dart::kFloat32ArrayElement: append(float{}); break;
+			case dart::kFloat64ArrayElement: append(double{}); break;
 			case dart::kFloat32x4ArrayElement:
 			case dart::kInt32x4ArrayElement:
 			case dart::kFloat64x2ArrayElement:
-				FATAL("TODO: simd array");
+			default:
+				return std::format("{}({}) <unsupported element type {}>",
+					app.GetClass(cid)->Name(), arr_len, (int)arr.ElementType());
 			}
 
 			txt += ']';
@@ -747,12 +720,9 @@ std::string DartDumper::ObjectToString(dart::Object& obj, bool simpleForm, bool 
 	// TODO: enum subclass
 	}
 
-	// many cids are instance. handling them after special classes.
-	ASSERT(obj.IsInstance());
-
-	if (cid < dart::kNumPredefinedCids) {
-		FATAL("Unhandle internal class %s (%ld)", app.GetClass(cid)->Name().c_str(), cid);
-	}
+	// Only application instances use the field layout understood by dumpInstance.
+	if (cid < dart::kNumPredefinedCids || !obj.IsInstance())
+		return std::format("<unsupported object cid={}>", cid);
 
 	// TODO: print library and package prefix
 	knownObjectPtrs.insert((intptr_t)obj.ptr());
@@ -878,6 +848,8 @@ std::string DartDumper::getPoolObjectDescription(intptr_t offset, bool simpleFor
 		auto& obj = dart::Object::Handle(pool.ObjectAt(idx));
 		if (obj.IsUnlinkedCall()) {
 			// since Dart 3.10, target type might be kTaggedObject
+			if (idx + 1 >= pool.Length())
+				return std::format("[pp+{:#x}] UnlinkedCall [missing target]", offset);
 			auto unlinkTargetType = pool.TypeAt(idx + 1);
 			if (unlinkTargetType == dart::ObjectPool::EntryType::kImmediate) {
 				const auto imm = pool.RawValueAt(idx + 1);
@@ -889,11 +861,11 @@ std::string DartDumper::getPoolObjectDescription(intptr_t offset, bool simpleFor
 					return std::format("[pp+{:#x}] UnlinkedCall: {:#x} - [unknown function]", offset, imm - app.base());
 				}
 			}
-			else {
-				ASSERT(unlinkTargetType == dart::ObjectPool::EntryType::kTaggedObject);
+			if (unlinkTargetType == dart::ObjectPool::EntryType::kTaggedObject) {
 				auto& obj2 = dart::Object::Handle(pool.ObjectAt(idx + 1));
 				return std::format("[pp+{:#x}] UnlinkedCall: {}", offset, ObjectToString(obj2, simpleForm));
 			}
+			return std::format("[pp+{:#x}] UnlinkedCall [unknown target type]", offset);
 		}
 		return std::format("[pp+{:#x}] {}", offset, ObjectToString(obj, simpleForm));
 	}
@@ -927,6 +899,7 @@ std::string DartDumper::getPoolObjectDescription(intptr_t offset, bool simpleFor
 void DartDumper::DumpObjectPool(const char* filename)
 {
 	std::ofstream of(filename);
+	of.exceptions(std::ios::failbit | std::ios::badbit);
 	const auto& pool = app.GetObjectPool();
 	intptr_t num = pool.Length();
 
@@ -943,11 +916,13 @@ void DartDumper::DumpObjectPool(const char* filename)
 		if (txt.compare(txt.find(']'), 15, "] UnlinkedCall:") == 0)
 			i++;
 	}
+	of.close();
 }
 
 void DartDumper::DumpObjects(const char* filename)
 {
 	std::ofstream of(filename);
+	of.exceptions(std::ios::failbit | std::ios::badbit);
 
 	auto& obj = dart::Object::Handle();
 	for (auto objPtr : knownObjectPtrs) {
@@ -957,4 +932,5 @@ void DartDumper::DumpObjects(const char* filename)
 		of << dumpInstance(obj, simpleForm, nestedObj, 0);
 		of << "\n\n";
 	}
+	of.close();
 }

@@ -135,20 +135,18 @@ std::string DartFunctionType::ToString() const
 		if (!params.empty()) {
 			txt += ", ";
 		}
-		if (hasNamedParam) {
-			txt += std::accumulate(optionalParams.begin() + 1, optionalParams.end(), optionalParams[0].type->ToString() + " " + optionalParams[0].name,
-				[](std::string x, const Parameter& y) {
-					return x + ", " + y.type->ToString() + " " + y.name;
-				}
-			);
+		txt += hasNamedParam ? '{' : '[';
+		for (size_t i = 0; i < optionalParams.size(); ++i) {
+			const auto& param = optionalParams[i];
+			if (i != 0)
+				txt += ", ";
+			if (hasNamedParam && param.isRequired)
+				txt += "required ";
+			txt += param.type->ToString();
+			if (hasNamedParam)
+				txt += " " + param.name;
 		}
-		else {
-			txt += std::accumulate(optionalParams.begin() + 1, optionalParams.end(), optionalParams[0].type->ToString(),
-				[](std::string x, const Parameter& y) {
-					return x + ", " + y.type->ToString();
-				}
-			);
-		}
+		txt += hasNamedParam ? '}' : ']';
 	}
 	txt += ") => " + resultType->ToString(); // close for function arguments and return type
 	if (IsNullable()) {
@@ -290,15 +288,15 @@ DartFunctionType* DartTypeDb::FindOrAdd(dart::FunctionTypePtr fnTypePtr)
 		dartFnType->optionalParams.reserve(num_opt_params);
 		const auto num_params = num_fixed_params + num_opt_params;
 		auto& name = dart::String::Handle();
-		const char* tmp = "";
 		for (auto i = num_fixed_params; i < num_params; i++) {
-			//dartFnType->params[i].type = FindOrAdd(fnType.ParameterTypeAt(i));
-			//dartFnType->params[i].name = name.ToCString();
+			std::string paramName;
+			bool isRequired = false;
 			if (dartFnType->hasNamedParam) {
+				isRequired = fnType.IsRequiredAt(i);
 				name = fnType.ParameterNameAt(i);
-				tmp = name.ToCString();
+				paramName = name.ToCString();
 			}
-			dartFnType->optionalParams.emplace_back(tmp, FindOrAdd(fnType.ParameterTypeAt(i)), nullptr);
+			dartFnType->optionalParams.emplace_back(std::move(paramName), FindOrAdd(fnType.ParameterTypeAt(i)), nullptr, isRequired);
 		}
 	}
 
@@ -359,23 +357,7 @@ const DartTypeArguments* DartTypeDb::FindOrAdd(dart::TypeArgumentsPtr typeArgsPt
 
 DartType* DartTypeDb::FindOrAdd(DartClass& dartCls, const dart::TypeArgumentsPtr typeArgsPtr)
 {
-	auto args = FindOrAdd(typeArgsPtr);
-	auto& types = typesByCid[dartCls.Id()];
-	// we want to find same type args
-	// so different pointer means another type
-	DartType* dartType;
-	auto it = std::find_if(types.begin(), types.end(), [&args](const DartType* dtype) {
-		return dtype->args == args;
-	});
-	if (it == types.end()) {
-		dartType = new DartType{ false, dartCls, args };
-		types.push_back(dartType);
-	}
-	else {
-		dartType = *it;
-	}
-
-	return dartType;
+	return FindOrAdd(dartCls.Id(), FindOrAdd(typeArgsPtr));
 }
 
 DartType* DartTypeDb::FindOrAdd(DartClass& dartCls, const dart::Instance& inst)
@@ -392,8 +374,9 @@ DartType* DartTypeDb::FindOrAdd(DartClass& dartCls, const dart::Instance& inst)
 
 DartType* DartTypeDb::FindOrAdd(uint32_t cid, const DartTypeArguments* typeArgs)
 {
+	// The same class and arguments may also occur in nullable VM types.
 	for (auto type : typesByCid[cid]) {
-		if (type->args == typeArgs)
+		if (!type->IsNullable() && type->args == typeArgs)
 			return type;
 	}
 	auto dartType = new DartType{ false, *classes[cid], typeArgs };

@@ -72,9 +72,14 @@ Dart_Isolate DartLoader::Load(LibAppInfo& libInfo)
 
 	init_dart(libInfo.vm_snapshot_data, libInfo.vm_snapshot_instructions);
 
-	auto isolate = load_isolate(libInfo.isolate_snapshot_data, libInfo.isolate_snapshot_instructions);
-
-	return isolate;
+	// Only a successful Dart_Initialize must be balanced by Dart_Cleanup.
+	try {
+		return load_isolate(libInfo.isolate_snapshot_data, libInfo.isolate_snapshot_instructions);
+	}
+	catch (...) {
+		Unload(); // The caller still owns the snapshot mapping during rollback.
+		throw;
+	}
 }
 
 template<typename T>

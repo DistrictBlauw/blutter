@@ -26,7 +26,7 @@ public:
 	DartFunction* AddFunction(const dart::Code& code);
 	DartField* AddField(const dart::ObjectPtr fieldPtr);
 	DartField* AddField(intptr_t offset, DartAbstractType* type, bool nativeNumber = false);
-	DartField* FindField(intptr_t offset);
+	DartField* FindField(intptr_t offset, bool isStatic);
 
 	//bool IsNative() { return lib.ptr == nullptr; }
 	bool IsTopClass() const { return dart::ClassTable::IsTopLevelCid(id); }

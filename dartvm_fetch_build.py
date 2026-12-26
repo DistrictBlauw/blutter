@@ -1,5 +1,6 @@
 import mmap
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -44,11 +45,20 @@ class DartLibInfo:
             self.has_compressed_ptrs = os_name != 'ios'
         else:
             self.has_compressed_ptrs = has_compressed_ptrs
-        self.lib_name = f'dartvm{version}_{os_name}_{arch}'
+        # These values also become directory names and CMake target names.
+        if not version or not re.fullmatch(r'[0-9]+\.[0-9]+[0-9A-Za-z.+-]*', version):
+            raise ValueError(f'Invalid Dart version: {version!r}')
+        if os_name not in ('android', 'ios') or arch not in ('arm64', 'x64'):
+            raise ValueError(f'Unsupported Dart target: {os_name} {arch}')
+        if snapshot_hash is not None and not re.fullmatch(r'[0-9a-fA-F]{32}', snapshot_hash):
+            raise ValueError(f'Invalid snapshot hash: {snapshot_hash!r}')
+        # version.cc embeds the snapshot hash, so even the SDK checkout is configuration-specific.
+        pointers = 'cp' if self.has_compressed_ptrs else 'uncompressed'
+        self.lib_name = f'dartvm{version}_{os_name}_{arch}_{pointers}_{snapshot_hash or "sdk"}'
 
 
 def checkout_dart(info: DartLibInfo):
-    clonedir = os.path.join(SDK_DIR, 'v'+info.version)
+    clonedir = os.path.join(SDK_DIR, info.lib_name)
 
     # if no version file,assume previous clone is failed. delete the whole directory and try again.
     version_file = os.path.join(clonedir, 'runtime', 'vm', 'version.cc')
@@ -133,13 +143,13 @@ def cmake_dart(info: DartLibInfo, target_dir: str):
         cpp_std = "17" if pos == -1 else content[pos+8:pos+10]
     
     # On windows, need developer command prompt for x64 (can check with "cl" command)
-    # create dartsdk/vx.y.z/CMakefile.list
     with open(CMAKE_TEMPLATE_FILE, 'r') as f:
         code = f.read()
     with open(os.path.join(target_dir, 'CMakeLists.txt'), 'w') as f:
-        f.write(code.replace('VERSION_PLACE_HOLDER', info.version).replace('CXX_STD_PLACE_HOLDER', cpp_std))
+        f.write(code.replace('LIBNAME_PLACE_HOLDER', info.lib_name)
+                    .replace('VERSION_PLACE_HOLDER', info.version)
+                    .replace('CXX_STD_PLACE_HOLDER', cpp_std))
 
-    # create dartsdk/vx.y.z/Config.cmake.in
     with open(os.path.join(target_dir, 'Config.cmake.in'), 'w') as f:
         f.write('@PACKAGE_INIT@\n\n')
         f.write('include ( "${CMAKE_CURRENT_LIST_DIR}/dartvmTarget.cmake" )\n\n')
@@ -149,8 +159,6 @@ def cmake_dart(info: DartLibInfo, target_dir: str):
     # cmake -GNinja -Bout3.0.3 -DCMAKE_BUILD_TYPE=Release
     #   add -DTARGET_ARCH=x64 for analyzing x64 libapp.so
     #   add -DTARGET_OS=ios for analyzing ios App
-    # Note: pointer compression feature is set from Flutter and no one change it when building app.
-    #       so only one build of Dart runtime is enough
     builddir = os.path.join(BUILD_DIR, info.lib_name)
     subprocess.run([CMAKE_CMD, '-GNinja', '-B', builddir, f'-DTARGET_OS={info.os_name}', f'-DTARGET_ARCH={info.arch}', 
         f'-DCOMPRESSED_PTRS={1 if info.has_compressed_ptrs else 0}', '-DCMAKE_BUILD_TYPE=Release', '--log-level=NOTICE'], 

@@ -37,11 +37,7 @@ class BlutterInput:
         self.no_analysis = no_analysis
 
         # Note: null-safety is detected in blutter application, so no need another build of blutter for null-safety
-        self.name_suffix = ''
-        if not dart_info.has_compressed_ptrs:
-            self.name_suffix += '_no-compressed-ptrs'
-        if no_analysis:
-            self.name_suffix += '_no-analysis'
+        self.name_suffix = '_no-analysis' if no_analysis else ''
         # derive blutter executable filename
         self.blutter_name = f'blutter_{dart_info.lib_name}{self.name_suffix}'
         self.blutter_file = os.path.join(BIN_DIR, self.blutter_name) + ('.exe' if os.name == 'nt' else '')
@@ -77,9 +73,10 @@ def extract_libs_from_apk(apk_file: str, out_dir: str):
         flutter_file = os.path.join(out_dir, flutter_info.filename)
         return app_file, flutter_file
 
-def find_compat_macro(dart_version: str, no_analysis: bool):
+def find_compat_macro(dart_info: DartLibInfo, no_analysis: bool):
     macros = []
-    include_path = os.path.join(PKG_INC_DIR, f'dartvm{dart_version}')
+    dart_version = dart_info.version
+    include_path = os.path.join(PKG_INC_DIR, dart_info.lib_name)
     vm_path = os.path.join(include_path, 'vm')
     with open(os.path.join(vm_path, 'class_id.h'), 'rb') as f:
         mm = mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ)
@@ -139,7 +136,7 @@ def cmake_blutter(input: BlutterInput):
     blutter_dir = os.path.join(SCRIPT_DIR, 'blutter')
     builddir = os.path.join(BUILD_DIR, input.blutter_name)
     
-    macros = find_compat_macro(input.dart_info.version, input.no_analysis)
+    macros = find_compat_macro(input.dart_info, input.no_analysis)
     my_env = None
     if platform.system() == 'Darwin':
         mac_ver = int(platform.mac_ver()[0].split('.', 1)[0])
@@ -180,10 +177,10 @@ def build_and_run(input: BlutterInput):
 
     # creating Visual Studio solution overrides building
     if input.create_vs_sln:
-        macros = find_compat_macro(input.dart_info.version, input.no_analysis)
+        macros = find_compat_macro(input.dart_info, input.no_analysis)
         blutter_dir = os.path.join(SCRIPT_DIR, 'blutter')
         dbg_output_path = os.path.abspath(os.path.join(input.outdir, 'out'))
-        dbg_cmd_args = f'-i {input.libapp_path} -o {dbg_output_path}'
+        dbg_cmd_args = subprocess.list2cmdline(['-i', os.path.abspath(input.libapp_path), '-o', dbg_output_path])
 
         vscmd_ver = os.getenv('VSCMD_VER')
         assert vscmd_ver is not None, "Need run blutter in Visual Studio Develeper console"
@@ -224,6 +221,11 @@ def main(indir: str, outdir: str, rebuild_blutter: bool, create_vs_sln: bool, no
     if indir.endswith(".apk"):
         with tempfile.TemporaryDirectory() as tmp_dir:
             libapp_file, libflutter_file = extract_libs_from_apk(indir, tmp_dir)
+            if create_vs_sln:
+                # Debug sessions outlive the APK extraction directory. Only libapp is needed.
+                os.makedirs(outdir, exist_ok=True)
+                debug_dir = tempfile.mkdtemp(prefix='blutter-input-', dir=os.path.abspath(outdir))
+                libapp_file = shutil.copyfile(libapp_file, os.path.join(debug_dir, 'libapp.so'))
             main2(libapp_file, libflutter_file, outdir, rebuild_blutter, create_vs_sln, no_analysis)
     else:
         libapp_file, libflutter_file = find_lib_files(indir)

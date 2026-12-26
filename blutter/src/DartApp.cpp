@@ -2,6 +2,7 @@
 #include "DartApp.h"
 #include "ElfHelper.h"
 #include "DartLoader.h"
+#include "InputDigest.h"
 PRAGMA_WARNING(push, 0)
 #include <vm/stub_code.h>
 #include <vm/heap/safepoint.h>
@@ -9,15 +10,10 @@ PRAGMA_WARNING(pop)
 #include <format>
 #include <iostream> // for debugging purpose
 
-DartApp::DartApp(const char* path) : ppool(NULL), nativeLib(0xdeadead), throwStubAddr(0)
+DartApp::DartApp(const char* path)
+	: libInfo(ElfHelper::MapLibAppSo(path)), ppool(NULL), nativeLib(0xdeadead), throwStubAddr(0)
 {
-	auto libInfo = ElfHelper::MapLibAppSo(path);
-	lib_base = libInfo.lib;
-	vm_snapshot_data = libInfo.vm_snapshot_data;
-	vm_snapshot_instructions = libInfo.vm_snapshot_instructions;
-	isolate_snapshot_data = libInfo.isolate_snapshot_data;
-	isolate_snapshot_instructions = libInfo.isolate_snapshot_instructions;
-
+	input_sha256 = InputSha256(libInfo.lib, mapped_size());
 	isolate = reinterpret_cast<dart::Isolate*>(DartLoader::Load(libInfo));
 
 	heap_base_ = dart::Thread::Current()->heap_base();

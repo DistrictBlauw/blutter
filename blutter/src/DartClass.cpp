@@ -170,7 +170,7 @@ DartField* DartClass::AddField(const dart::ObjectPtr fieldPtr)
 
 DartField* DartClass::AddField(intptr_t offset, DartAbstractType* type, bool nativeNumber)
 {
-	auto dartField = FindField(offset);
+	auto dartField = FindField(offset, /*isStatic=*/false);
 	if (dartField == nullptr) {
 		dartField = new DartField(*this, (uint32_t)offset, type);
 		fields.push_back(dartField);
@@ -193,9 +193,11 @@ DartField* DartClass::AddField(intptr_t offset, DartAbstractType* type, bool nat
 	return dartField;
 }
 
-DartField* DartClass::FindField(intptr_t offset)
+DartField* DartClass::FindField(intptr_t offset, bool isStatic)
 {
-	auto it = std::find_if(fields.begin(), fields.end(), [offset](const DartField* field) { return field->Offset() == offset; });
+	auto it = std::find_if(fields.begin(), fields.end(), [offset, isStatic](const DartField* field) {
+		return field->Offset() == offset && field->IsStatic() == isStatic;
+	});
 	if (it == fields.end())
 		return nullptr;
 	return *it;

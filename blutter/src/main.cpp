@@ -20,9 +20,11 @@ int main(int argc, char** argv)
 		auto& libappPath = args::get(infile);
 
 		std::filesystem::path outDir{ args::get(outdir) };
-		std::error_code ec;
-		if (!std::filesystem::create_directory(outDir, ec) && ec.value() != 0) {
-			std::cerr << "Failed to create output directory: " << ec.message() << "\n";
+		// Never merge two runs or remove files belonging to a previous export.
+		std::filesystem::create_directories(outDir);
+		if (!std::filesystem::is_empty(outDir)) {
+			std::cerr << "Output directory is not empty: " << outDir
+				<< ". Select a new or empty directory.\n";
 			return 1;
 		}
 
@@ -75,6 +77,7 @@ int main(int argc, char** argv)
 	}
 	catch (std::exception& e) {
 		std::cerr << "exception: " << e.what() << "\n";
+		return 1;
 	}
 
 	return 0;

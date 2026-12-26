@@ -43,7 +43,23 @@ include(sourcelist.cmake)
 list(TRANSFORM SRCS PREPEND "${SRCDIR}/")
 add_executable(${BINNAME} ${SRCS})
 
+# Embed the importer so a relocated executable does not need the source tree.
+set(IDA_TEMPLATE "${PROJECT_SOURCE_DIR}/../scripts/ida_import.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${IDA_TEMPLATE}")
+file(READ "${IDA_TEMPLATE}" IDA_PYTHON)
+# Separate Python paragraphs into adjacent literals (MSVC's per-literal limit is 16 KiB).
+string(REPLACE "\n\n" "\n\n)IDAPY\"\nR\"IDAPY(" IDA_PYTHON "${IDA_PYTHON}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ida_import.inc"
+	CONTENT "R\"IDAPY(@IDA_PYTHON@)IDAPY\"" @ONLY)
+target_include_directories(${BINNAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 target_link_libraries(${BINNAME} PRIVATE ${DARTLIB} capstone)
+if(WIN32)
+	target_link_libraries(${BINNAME} PRIVATE bcrypt)
+elseif(NOT APPLE)
+	find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+	target_link_libraries(${BINNAME} PRIVATE OpenSSL::Crypto)
+endif()
 
 target_precompile_headers(${BINNAME} PRIVATE "${SRCDIR}/pch.h")
 
